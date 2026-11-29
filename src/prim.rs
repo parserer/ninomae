@@ -109,6 +109,28 @@ pub fn encode_oid(arcs: &[u128]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// `2^exponent` as an exactly represented `f64`: zero below the subnormal
+/// range and infinity above the normal one.
+///
+/// Built from the bit pattern because the precision of `f64::powi` is not
+/// guaranteed, and DER needs these to be exact.
+fn power_of_two(exponent: i32) -> f64 {
+    match exponent {
+        ..=-1075 => 0.0,
+        -1074..=-1023 => f64::from_bits(1u64 << (exponent + 1074)),
+        -1022..=1023 => f64::from_bits(((exponent + 1023) as u64) << 52),
+        _ => f64::INFINITY,
+    }
+}
+
+/// `value * 2^exponent`, exact whenever the result is representable.
+pub(crate) fn scale_by_power_of_two(value: f64, exponent: i32) -> f64 {
+    // In two steps, so that neither factor leaves the range of an f64 when
+    // the product does not.
+    let half = exponent / 2;
+    value * power_of_two(half) * power_of_two(exponent - half)
+}
+
 /// Decode REAL contents (X.690 8.5) to an `f64`.
 ///
 /// Base-10 (ISO 6093) forms are accepted under BER only: an `f64` cannot
@@ -180,9 +202,7 @@ pub fn decode_real(content: &[u8], rules: Rules) -> Result<f64> {
                 "REAL mantissa needs more than 53 bits and cannot be held in an f64",
             );
         }
-        let exponent = exponent.clamp(-4000, 4000) as i32;
-        let half = exponent / 2;
-        let value = (mantissa as f64) * 2f64.powi(half) * 2f64.powi(exponent - half);
+        let value = scale_by_power_of_two(mantissa as f64, exponent.clamp(-4000, 4000) as i32);
         if value == 0.0 || value.is_infinite() {
             return err(
                 ErrorKind::Unsupported,
@@ -380,7 +400,7 @@ pub fn decode_string(kind: StringKind, content: &[u8]) -> Result<String> {
             .map_err(|_| bad("is not valid UTF-8"))?
             .to_string(),
         StringKind::Bmp => {
-            if content.len() % 2 != 0 {
+            if !content.len().is_multiple_of(2) {
                 return Err(bad("has an odd number of octets"));
             }
             let units: Vec<u16> = content
@@ -393,7 +413,7 @@ pub fn decode_string(kind: StringKind, content: &[u8]) -> Result<String> {
                 .map_err(|_| bad("contains a surrogate code unit"))?
         }
         StringKind::Universal => {
-            if content.len() % 4 != 0 {
+            if !content.len().is_multiple_of(4) {
                 return Err(bad("length is not a multiple of four octets"));
             }
             content
@@ -618,6 +638,20 @@ mod tests {
         // ISO 6093 NR3
         assert_eq!(decode_real(b"\x03125.E-2", Rules::Ber).unwrap(), 1.25);
         assert!(decode_real(b"\x03125.E-2", Rules::Der).is_err());
+    }
+
+    #[test]
+    fn powers_of_two_are_exact() {
+        assert_eq!(power_of_two(0), 1.0);
+        assert_eq!(power_of_two(-1), 0.5);
+        assert_eq!(power_of_two(10), 1024.0);
+        assert_eq!(power_of_two(-1074), 5e-324);
+        assert_eq!(power_of_two(-1022), f64::MIN_POSITIVE);
+        assert_eq!(power_of_two(1023) * (2.0 - f64::EPSILON), f64::MAX);
+        assert_eq!(power_of_two(-1075), 0.0);
+        assert_eq!(power_of_two(1024), f64::INFINITY);
+        assert_eq!(scale_by_power_of_two(3.0, -1074), 1.5e-323);
+        assert_eq!(scale_by_power_of_two(1.0, 1023), power_of_two(1023));
     }
 
     #[test]

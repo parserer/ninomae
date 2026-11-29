@@ -2,7 +2,7 @@
 name = "ninomae"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 description = "ASN.1 toolkit: schema-driven BER/DER encoding and decoding with a cargo-like CLI"
 license = "MIT"
 repository = "https://github.com/parserer/ninomae"

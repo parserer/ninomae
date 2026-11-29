@@ -700,6 +700,53 @@ fn default_value(raw: &ASN1Value, ty: &Type, schema: &Schema, module: &str) -> O
         {
             Value::SequenceOf(Vec::new())
         }
+        (
+            ASN1Value::SequenceOrSet(items),
+            Kind::Sequence { fields, .. } | Kind::Set { fields, .. },
+        ) => {
+            let mut given = Vec::new();
+            for (name, item) in items {
+                let field = fields.iter().find(|f| Some(&f.name) == name.as_ref())?;
+                given.push((
+                    field.name.clone(),
+                    default_value(item, &field.ty, schema, module)?,
+                ));
+            }
+            Value::Sequence(given)
+        }
+        (
+            ASN1Value::LinkedStructLikeValue(items),
+            Kind::Sequence { fields, .. } | Kind::Set { fields, .. },
+        ) => {
+            let mut given = Vec::new();
+            for (name, _, item) in items {
+                let field = fields.iter().find(|f| &f.name == name)?;
+                given.push((
+                    field.name.clone(),
+                    default_value(item.value(), &field.ty, schema, module)?,
+                ));
+            }
+            Value::Sequence(given)
+        }
+        (ASN1Value::SequenceOrSet(items), Kind::SequenceOf(element) | Kind::SetOf(element))
+            if items.iter().all(|(name, _)| name.is_none()) =>
+        {
+            Value::SequenceOf(
+                items
+                    .iter()
+                    .map(|(_, item)| default_value(item, element, schema, module))
+                    .collect::<Option<Vec<_>>>()?,
+            )
+        }
+        (
+            ASN1Value::LinkedArrayLikeValue(items),
+            Kind::SequenceOf(element) | Kind::SetOf(element),
+        ) => Value::SequenceOf(
+            items
+                .iter()
+                .map(|item| default_value(item, element, schema, module))
+                .collect::<Option<Vec<_>>>()?,
+        ),
         (ASN1Value::SequenceOrSet(items), Kind::BitString { .. }) if items.is_empty() => {
             Value::bit_string(Vec::new(), 0)
         }

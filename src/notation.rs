@@ -18,11 +18,12 @@ const MAX_DEPTH: usize = 128;
 
 /// Render `value` of type `ty` in ASN.1 value notation.
 pub fn to_notation(schema: &Schema, ty: &Type, value: &Value) -> Result<String> {
-    print(schema, ty, value, 0)
+    print(schema, ty, value, 0, 0)
 }
 
-/// `depth` is both the nesting level and the indentation of the value.
-fn print(schema: &Schema, ty: &Type, value: &Value, depth: usize) -> Result<String> {
+/// `depth` bounds the recursion; `indent` is the indentation level of the
+/// line the value starts on.
+fn print(schema: &Schema, ty: &Type, value: &Value, depth: usize, indent: usize) -> Result<String> {
     if depth > MAX_DEPTH {
         return err(ErrorKind::DepthLimit, "value nests too deeply to print");
     }
@@ -66,18 +67,18 @@ fn print(schema: &Schema, ty: &Type, value: &Value, depth: usize) -> Result<Stri
                         format!("no component named {name}"),
                     )
                 })?;
-                let text =
-                    print(schema, &field.ty, component, depth + 1).map_err(|e| e.within(name))?;
+                let text = print(schema, &field.ty, component, depth + 1, indent + 1)
+                    .map_err(|e| e.within(name))?;
                 parts.push(format!("{name} {text}"));
             }
-            braces(parts, depth)
+            braces(parts, indent)
         }
         (Kind::SequenceOf(element) | Kind::SetOf(element), Value::SequenceOf(items)) => {
             let mut parts = Vec::new();
             for item in items {
-                parts.push(print(schema, element, item, depth + 1)?);
+                parts.push(print(schema, element, item, depth + 1, indent + 1)?);
             }
-            braces(parts, depth)
+            braces(parts, indent)
         }
         (Kind::Choice { alternatives, .. }, Value::Choice(name, inner)) => {
             let alternative = alternatives
@@ -89,8 +90,8 @@ fn print(schema: &Schema, ty: &Type, value: &Value, depth: usize) -> Result<Stri
                         format!("CHOICE has no alternative {name}"),
                     )
                 })?;
-            let text =
-                print(schema, &alternative.ty, inner, depth + 1).map_err(|e| e.within(name))?;
+            let text = print(schema, &alternative.ty, inner, depth + 1, indent)
+                .map_err(|e| e.within(name))?;
             format!("{name} : {text}")
         }
         _ => return Err(mismatch()),
@@ -111,7 +112,7 @@ fn print_real(f: f64) -> String {
 }
 
 fn print_bit_string(named: &[(String, usize)], bytes: &[u8], bit_len: usize) -> String {
-    let bit = |i: usize| bytes[i / 8] & (0x80 >> (i % 8)) != 0;
+    let bit = |i: usize| bytes.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0);
     let set: Vec<usize> = (0..bit_len).filter(|i| bit(*i)).collect();
     let names: Option<Vec<&str>> = set
         .iter()
@@ -128,7 +129,7 @@ fn print_bit_string(named: &[(String, usize)], bytes: &[u8], bit_len: usize) -> 
                 format!("{{ {} }}", names.join(", "))
             }
         }
-        _ if bit_len % 8 == 0 => format!("'{}'H", hex(bytes)),
+        _ if bit_len.is_multiple_of(8) => format!("'{}'H", hex(bytes)),
         _ => format!(
             "'{}'B",
             (0..bit_len)
@@ -143,9 +144,9 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 /// Join the already printed members of a braced value that sits at
-/// indentation `depth`. Members are never re-indented afterwards, because a
+/// indentation level `indent`. Members are never re-indented afterwards, because a
 /// quoted string may contain line breaks that must stay as they are.
-fn braces(parts: Vec<String>, depth: usize) -> String {
+fn braces(parts: Vec<String>, indent: usize) -> String {
     if parts.is_empty() {
         return "{}".to_string();
     }
@@ -154,12 +155,12 @@ fn braces(parts: Vec<String>, depth: usize) -> String {
     if one_line {
         format!("{{ {} }}", parts.join(", "))
     } else {
-        let inner = "  ".repeat(depth + 1);
+        let inner = "  ".repeat(indent + 1);
         let separator = format!(",\n{inner}");
         format!(
             "{{\n{inner}{}\n{}}}",
             parts.join(&separator),
-            "  ".repeat(depth)
+            "  ".repeat(indent)
         )
     }
 }
@@ -540,7 +541,7 @@ impl Parser<'_> {
             let value = match base.to_u8() {
                 Some(10) => format!("{mantissa}e{exponent}").parse::<f64>().ok(),
                 Some(2) => match (mantissa.to_f64(), exponent.to_i32()) {
-                    (Some(m), Some(e)) => Some(m * 2f64.powi(e / 2) * 2f64.powi(e - e / 2)),
+                    (Some(m), Some(e)) => Some(crate::prim::scale_by_power_of_two(m, e)),
                     _ => None,
                 },
                 _ => return Err(self.error_here("the base of a REAL value must be 2 or 10")),

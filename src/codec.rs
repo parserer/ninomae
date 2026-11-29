@@ -108,6 +108,7 @@ impl Schema {
                 } else {
                     // With a named bit list, trailing zero bits are not
                     // significant and DER removes them (X.690 11.2.2).
+                    prim::encode_bit_string(bytes, *bit_len)?;
                     let (bytes, bit_len) = strip_trailing_zero_bits(bytes, *bit_len);
                     prim::encode_bit_string(&bytes, bit_len)?
                 }
