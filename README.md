@@ -62,8 +62,8 @@ schema files instead of using `src/`; `compile --all` also encodes constants
 (values of type `INTEGER`, `BOOLEAN` or `OBJECT IDENTIFIER`, which are
 otherwise treated as building blocks).
 
-The output of `decode` is itself valid input for `compile`, and compiles back
-to the same bytes.
+The output of `decode` is itself valid input for `compile`; when what was
+decoded was DER, it compiles back to the same bytes.
 
 Errors point at the source or the byte that caused them:
 
@@ -191,8 +191,10 @@ input. The crate contains no `unsafe` code.
   certificate verifies.
 - Every command in this README, run through the real binary
   (`tests/cli.rs`).
+- Miri on the unit tests.
 - Two [`cargo fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets in
-  `fuzz/`, which assert the same properties on arbitrary input:
+  `fuzz/`, which assert the same properties on arbitrary input. CI runs
+  them for a few minutes per push; longer runs are up to you:
 
   ```console
   $ cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds/decode
