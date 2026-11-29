@@ -21,6 +21,7 @@ pub fn to_notation(schema: &Schema, ty: &Type, value: &Value) -> Result<String> 
     print(schema, ty, value, 0)
 }
 
+/// `depth` is both the nesting level and the indentation of the value.
 fn print(schema: &Schema, ty: &Type, value: &Value, depth: usize) -> Result<String> {
     if depth > MAX_DEPTH {
         return err(ErrorKind::DepthLimit, "value nests too deeply to print");
@@ -69,14 +70,14 @@ fn print(schema: &Schema, ty: &Type, value: &Value, depth: usize) -> Result<Stri
                     print(schema, &field.ty, component, depth + 1).map_err(|e| e.within(name))?;
                 parts.push(format!("{name} {text}"));
             }
-            braces(parts)
+            braces(parts, depth)
         }
         (Kind::SequenceOf(element) | Kind::SetOf(element), Value::SequenceOf(items)) => {
             let mut parts = Vec::new();
             for item in items {
                 parts.push(print(schema, element, item, depth + 1)?);
             }
-            braces(parts)
+            braces(parts, depth)
         }
         (Kind::Choice { alternatives, .. }, Value::Choice(name, inner)) => {
             let alternative = alternatives
@@ -141,7 +142,10 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-fn braces(parts: Vec<String>) -> String {
+/// Join the already printed members of a braced value that sits at
+/// indentation `depth`. Members are never re-indented afterwards, because a
+/// quoted string may contain line breaks that must stay as they are.
+fn braces(parts: Vec<String>, depth: usize) -> String {
     if parts.is_empty() {
         return "{}".to_string();
     }
@@ -150,11 +154,13 @@ fn braces(parts: Vec<String>) -> String {
     if one_line {
         format!("{{ {} }}", parts.join(", "))
     } else {
-        let indented: Vec<String> = parts
-            .iter()
-            .map(|p| format!("  {}", p.replace('\n', "\n  ")))
-            .collect();
-        format!("{{\n{}\n}}", indented.join(",\n"))
+        let inner = "  ".repeat(depth + 1);
+        let separator = format!(",\n{inner}");
+        format!(
+            "{{\n{inner}{}\n{}}}",
+            parts.join(&separator),
+            "  ".repeat(depth)
+        )
     }
 }
 

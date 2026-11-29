@@ -56,12 +56,13 @@ impl Schema {
                 let Value::Any(raw) = value else {
                     return mismatch("an open type", value);
                 };
-                let mut reader = Reader::new(raw, Rules::Ber);
-                reader.read().and_then(|_| reader.finish()).map_err(|e| {
+                // The output is DER, so the embedded encoding must be too, as
+                // far as that can be told without knowing its type.
+                check_open_type(raw, Rules::Der).map_err(|e| {
                     Error::new(
                         e.kind,
                         format!(
-                            "open type value is not one complete encoding: {}",
+                            "open type value is not one complete DER encoding: {}",
                             e.message
                         ),
                     )
@@ -267,6 +268,12 @@ impl Schema {
             }
             Kind::Any => {
                 let tlv = reader.read()?;
+                if reader.rules() == Rules::Der {
+                    check_open_type(tlv.raw, Rules::Der).map_err(|e| Error {
+                        offset: e.offset.map(|o| o + tlv.offset),
+                        ..e
+                    })?;
+                }
                 Ok(Value::Any(tlv.raw.to_vec()))
             }
             kind => {
@@ -487,6 +494,28 @@ impl Schema {
         }
         Ok(Value::SequenceOf(items))
     }
+}
+
+/// Check that `raw` is exactly one encoding whose tags and lengths, at every
+/// level of nesting, follow `rules`. The contents of primitive encodings
+/// cannot be checked without knowing their types.
+fn check_open_type(raw: &[u8], rules: Rules) -> Result<()> {
+    fn walk(reader: &mut Reader<'_>) -> Result<()> {
+        while !reader.is_empty() {
+            let tlv = reader.read()?;
+            if tlv.constructed {
+                walk(&mut reader.child(&tlv)?)?;
+            }
+        }
+        Ok(())
+    }
+    let mut reader = Reader::new(raw, rules);
+    let tlv = reader.read()?;
+    reader.finish()?;
+    if tlv.constructed {
+        walk(&mut reader.child(&tlv)?)?;
+    }
+    Ok(())
 }
 
 fn wrappers<'a>(resolved: &'a Resolved<'_>) -> &'a [Tag] {

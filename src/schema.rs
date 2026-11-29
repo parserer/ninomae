@@ -351,6 +351,129 @@ impl Schema {
         }
     }
 
+    /// Types that cannot be encoded or decoded, as `(module, type, reason)`:
+    /// those that refer to undefined types or use unsupported constructs,
+    /// directly or in a component.
+    pub fn unusable_types(&self) -> Vec<(String, String, String)> {
+        fn walk(schema: &Schema, ty: &Type, path: &str) -> Option<String> {
+            let resolved = match schema.resolve(ty) {
+                Ok(resolved) => resolved,
+                Err(e) if path.is_empty() => return Some(e.message),
+                Err(e) => return Some(format!("{path}: {}", e.message)),
+            };
+            // A reference is checked where it is defined, not at each use.
+            if matches!(ty.kind, Kind::Ref { .. }) {
+                return None;
+            }
+            let join = |name: &str| {
+                if path.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{path}.{name}")
+                }
+            };
+            if let Some(clash) = schema.tag_clash(&resolved.base.kind) {
+                return Some(if path.is_empty() {
+                    clash
+                } else {
+                    format!("{path}: {clash}")
+                });
+            }
+            match &resolved.base.kind {
+                Kind::Sequence { fields, .. } | Kind::Set { fields, .. } => fields
+                    .iter()
+                    .find_map(|f| walk(schema, &f.ty, &join(&f.name))),
+                Kind::Choice { alternatives, .. } => alternatives
+                    .iter()
+                    .find_map(|a| walk(schema, &a.ty, &join(&a.name))),
+                Kind::SequenceOf(element) | Kind::SetOf(element) => {
+                    walk(schema, element, &join("element"))
+                }
+                _ => None,
+            }
+        }
+        let mut found = Vec::new();
+        for (module, name) in self.type_names() {
+            let Some(ty) = self.modules.get(module).and_then(|m| m.types.get(name)) else {
+                continue;
+            };
+            if let Some(reason) = walk(self, ty, "") {
+                found.push((module.to_string(), name.to_string(), reason));
+            }
+        }
+        found
+    }
+
+    /// Describe two components that a decoder could not tell apart because
+    /// their tags are not distinct (X.680 25.6, 27.3 and 29.3), if any.
+    fn tag_clash(&self, kind: &Kind) -> Option<String> {
+        // Tags of each component; unresolvable ones are reported elsewhere.
+        let tags_of = |ty: &Type| self.leading_tags(ty).ok();
+        let clash = |a: &str, a_tags: &Option<Vec<Tag>>, b: &str, b_tags: &Option<Vec<Tag>>| {
+            let common = match (a_tags, b_tags) {
+                (Some(x), Some(y)) => x.iter().find(|t| y.contains(t)).map(Tag::to_string),
+                // An open type can start with any tag at all.
+                _ => Some("any tag".to_string()),
+            }?;
+            Some(format!(
+                "components {a} and {b} cannot be told apart: both can start with {common}"
+            ))
+        };
+        match kind {
+            Kind::Choice { alternatives, .. } => {
+                let tags: Vec<_> = alternatives
+                    .iter()
+                    .map(|a| tags_of(&a.ty))
+                    .collect::<Option<_>>()?;
+                for (i, a) in alternatives.iter().enumerate() {
+                    for (j, b) in alternatives.iter().enumerate().skip(i + 1) {
+                        if let Some(found) = clash(&a.name, &tags[i], &b.name, &tags[j]) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            Kind::Set { fields, .. } => {
+                let tags: Vec<_> = fields
+                    .iter()
+                    .map(|f| tags_of(&f.ty))
+                    .collect::<Option<_>>()?;
+                for (i, a) in fields.iter().enumerate() {
+                    for (j, b) in fields.iter().enumerate().skip(i + 1) {
+                        if let Some(found) = clash(&a.name, &tags[i], &b.name, &tags[j]) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            Kind::Sequence { fields, .. } => {
+                // A component that may be absent must differ from every
+                // component up to and including the next mandatory one.
+                let tags: Vec<_> = fields
+                    .iter()
+                    .map(|f| tags_of(&f.ty))
+                    .collect::<Option<_>>()?;
+                for (i, a) in fields.iter().enumerate() {
+                    if !(a.optional || a.has_default) {
+                        continue;
+                    }
+                    for (j, b) in fields.iter().enumerate().skip(i + 1) {
+                        if let Some(found) = clash(&a.name, &tags[i], &b.name, &tags[j]) {
+                            return Some(found);
+                        }
+                        if !(b.optional || b.has_default) {
+                            break;
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// The value assignments of the schema, in source order.
     pub fn values(&self) -> &[ValueAssignment] {
         &self.values

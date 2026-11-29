@@ -294,22 +294,101 @@ fn is_class_like(word: &str) -> bool {
         && !BUILTIN_WORDS.contains(&word)
 }
 
-/// Names of the types defined by `source`, used to tell values of all-caps
-/// types from information objects of a class.
-pub(crate) fn defined_types(source: &str) -> Result<BTreeSet<String>> {
+/// The types defined by `source` as `(module, name)`, used to tell values of
+/// all-caps types from information objects of a class, and to notice
+/// definitions the schema parser drops.
+///
+/// Fails on a parameterized type that refers to itself: the schema parser
+/// recurses without bound on those.
+pub(crate) fn defined_types(source: &str) -> Result<Vec<(String, String)>> {
     let tokens = tokenize(source, 1, 1).map_err(as_schema_error)?;
-    let mut names = BTreeSet::new();
+    let mut names = Vec::new();
     for module in find_modules(&tokens) {
-        for a in assignments(&tokens, module.body.clone()) {
+        let found = assignments(&tokens, module.body.clone());
+        for (n, a) in found.iter().enumerate() {
             let is_class = tokens.get(a.assign + 1).is_some_and(|t| t.is_word("CLASS"));
-            if a.value_name.is_none() && !is_class {
-                if let Some(name) = tokens[a.start].upper_word() {
-                    names.insert(name.to_string());
-                }
+            let Some(name) = tokens[a.start].upper_word() else {
+                continue;
+            };
+            if a.value_name.is_some() || is_class {
+                continue;
             }
+            let parameterized = tokens[a.assign - 1].is_punct("}");
+            // `Set CLASS ::= { ... }` (an object set) has two words before `::=`.
+            if !parameterized && a.start + 1 != a.assign {
+                continue;
+            }
+            if parameterized {
+                let end = found.get(n + 1).map_or(module.body.end, |next| next.start);
+                if tokens[a.assign + 1..end].iter().any(|t| t.is_word(name)) {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        format!("recursive parameterized type {name} is not supported"),
+                    )
+                    .at_position(tokens[a.start].line, tokens[a.start].column));
+                }
+                continue;
+            }
+            names.push((module.name.clone(), name.to_string()));
         }
     }
     Ok(names)
+}
+
+/// Split `source` into one text per module, each padded so that line and
+/// column numbers match the original. Empty if no module header is found.
+pub(crate) fn split_modules(source: &str) -> Result<Vec<String>> {
+    let tokens = tokenize(source, 1, 1).map_err(as_schema_error)?;
+    let mut texts = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if !token.is_word("DEFINITIONS") || i == 0 {
+            continue;
+        }
+        let mut name_index = i - 1;
+        if tokens[name_index].is_punct("}") {
+            match group_start(&tokens, name_index, 0) {
+                Some(open) if open > 0 => name_index = open - 1,
+                _ => continue,
+            }
+        }
+        if tokens[name_index].upper_word().is_none() {
+            continue;
+        }
+        let Some(module) = find_modules(&tokens[name_index..]).into_iter().next() else {
+            continue;
+        };
+        let start = &tokens[name_index];
+        // `body.end` is the END token, relative to `name_index`.
+        let end = tokens
+            .get(name_index + module.body.end)
+            .map_or(source.len(), |t| t.end);
+        let mut text = "\n".repeat(start.line - 1);
+        text.push_str(&" ".repeat(start.column - 1));
+        // Without a tag default a module has EXPLICIT TAGS (X.680 13.2); the
+        // schema parser assumes IMPLICIT, so state the default for it.
+        let header_end = (i..tokens.len())
+            .find(|j| tokens[*j].is_punct("::="))
+            .unwrap_or(i);
+        if tokens[i..header_end].iter().any(|t| t.is_word("TAGS")) {
+            text.push_str(&source[start.start..end]);
+        } else {
+            text.push_str(&source[start.start..token.end]);
+            text.push_str(" EXPLICIT TAGS");
+            text.push_str(&source[token.end..end]);
+        }
+        text.push('\n');
+        texts.push((end, text));
+    }
+    // A module header found inside an earlier module's span is not a module.
+    let mut result = Vec::new();
+    let mut covered = 0;
+    for (end, text) in texts {
+        if end > covered {
+            covered = end;
+            result.push(text);
+        }
+    }
+    Ok(result)
 }
 
 fn as_schema_error(mut e: Error) -> Error {
@@ -433,7 +512,11 @@ END
 
     #[test]
     fn extracts_values_and_keeps_types() {
-        let known = defined_types(MODULE).unwrap();
+        let known: BTreeSet<String> = defined_types(MODULE)
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
         assert_eq!(
             known.iter().map(String::as_str).collect::<Vec<_>>(),
             ["A", "Alias", "B", "PDU"]
@@ -481,6 +564,40 @@ END
         assert!(prepared.text.contains("obj SOME-CLASS ::= { &id 1 }"));
         assert!(prepared.text.contains("B ::= INTEGER"));
         assert_eq!(prepared.values[0].module, "Test");
+    }
+
+    #[test]
+    fn recursive_parameterized_type_is_rejected() {
+        let e = defined_types(
+            "M DEFINITIONS ::= BEGIN\nList { T } ::= SEQUENCE { e T, next List { T } OPTIONAL }\nEND",
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert_eq!(e.position, Some((2, 1)));
+        // a parameterized type that is not recursive is left to the schema parser
+        assert!(
+            defined_types("M DEFINITIONS ::= BEGIN\nS { T } ::= SEQUENCE { e T }\nEND")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn splits_modules_keeping_positions() {
+        let source = "-- header\nA DEFINITIONS ::= BEGIN\nX ::= INTEGER\nEND\n\n  B { iso 1 } DEFINITIONS ::= BEGIN\nY ::= NULL\nEND -- done\n";
+        let parts = split_modules(source).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            "\nA DEFINITIONS EXPLICIT TAGS ::= BEGIN\nX ::= INTEGER\nEND\n"
+        );
+        assert_eq!(
+            parts[1],
+            "\n\n\n\n\n  B { iso 1 } DEFINITIONS EXPLICIT TAGS ::= BEGIN\nY ::= NULL\nEND\n"
+        );
+        let stated = split_modules("C DEFINITIONS IMPLICIT TAGS ::= BEGIN END").unwrap();
+        assert_eq!(stated[0], "C DEFINITIONS IMPLICIT TAGS ::= BEGIN END\n");
+        assert!(split_modules("nothing here").unwrap().is_empty());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use rasn_compiler::prelude::ir::{
 };
 use rasn_compiler::prelude::{
     Backend, CompilerError, ExtensibilityEnvironment, GeneratedModule, GeneratorError,
-    LexerErrorType, TaggingEnvironment, ToplevelDefinition,
+    LexerErrorType, LinkerErrorType, TaggingEnvironment, ToplevelDefinition,
 };
 use rasn_compiler::Compiler;
 use std::cell::RefCell;
@@ -51,37 +51,29 @@ impl Backend for Capture {
 }
 
 fn run_compiler(
-    texts: &[&str],
-) -> std::result::Result<(Vec<ToplevelDefinition>, Vec<String>), CompilerError> {
+    text: &str,
+) -> std::result::Result<(Vec<ToplevelDefinition>, Vec<CompilerError>), CompilerError> {
     CAPTURED.with(|c| c.borrow_mut().clear());
-    let mut texts = texts.iter();
-    let Some(first) = texts.next() else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let mut compiler = Compiler::<Capture, _>::new().add_asn_literal(*first);
-    for text in texts {
-        compiler = compiler.add_asn_literal(*text);
-    }
-    let result = compiler.compile_to_string();
+    let result = Compiler::<Capture, _>::new()
+        .add_asn_literal(text)
+        .compile_to_string();
     let definitions = CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let result = result?;
-    Ok((
-        definitions,
-        result.warnings.iter().map(|w| w.to_string()).collect(),
-    ))
+    Ok((definitions, result?.warnings))
 }
 
 fn schema_error(e: &CompilerError, file: Option<&str>) -> Error {
     let mut error = match e {
         CompilerError::Lexer(lexer) => match &lexer.kind {
             LexerErrorType::MatchingError(report) => {
-                let reason = report.reason.trim();
-                let message = if reason.is_empty() {
-                    "ASN.1 syntax error".to_string()
+                // The parser reports where the definition it could not parse
+                // begins, with a column one past the 1-based column.
+                let message = if report.unexpected_eof {
+                    "ASN.1 syntax error: unexpected end of input in the definition that starts here"
                 } else {
-                    format!("ASN.1 syntax error: {reason}")
+                    "ASN.1 syntax error in the definition that starts here"
                 };
-                Error::new(ErrorKind::Schema, message).at_position(report.line, report.column)
+                Error::new(ErrorKind::Schema, message)
+                    .at_position(report.line, report.column.saturating_sub(1).max(1))
             }
             _ => Error::new(ErrorKind::Schema, lexer.to_string()),
         },
@@ -94,11 +86,12 @@ fn schema_error(e: &CompilerError, file: Option<&str>) -> Error {
 }
 
 pub(super) fn load(sources: &[Source<'_>]) -> Result<Schema> {
-    let mut known_types = std::collections::BTreeSet::new();
+    let mut defined = Vec::new();
     for s in sources {
-        let names = source::defined_types(s.text).map_err(|e| with_file(e, s.name))?;
-        known_types.extend(names);
+        defined.extend(source::defined_types(s.text).map_err(|e| with_file(e, s.name))?);
     }
+    let known_types: std::collections::BTreeSet<String> =
+        defined.iter().map(|(_, name)| name.clone()).collect();
     let mut counter = 0;
     let mut prepared = Vec::new();
     let mut values = Vec::new();
@@ -108,22 +101,35 @@ pub(super) fn load(sources: &[Source<'_>]) -> Result<Schema> {
         values.extend(p.values);
         prepared.push(p.text);
     }
-    let texts: Vec<&str> = prepared.iter().map(String::as_str).collect();
-    let (definitions, warnings) = match run_compiler(&texts) {
-        Ok(ok) => ok,
-        Err(e) => {
-            // Syntax errors do not say which source they are in: find out by
-            // parsing each source on its own.
-            for (text, s) in texts.iter().zip(sources) {
-                if let Err(single) = run_compiler(&[text]) {
-                    if matches!(single, CompilerError::Lexer(_)) {
-                        return Err(schema_error(&single, s.name));
-                    }
+    // Each module is parsed on its own: the schema parser keeps a single
+    // definition per type name across everything it is given, while real
+    // schemas routinely define the same name in several modules. References
+    // between modules are linked by this crate instead.
+    let mut definitions = Vec::new();
+    let mut warnings = Vec::new();
+    for (text, s) in prepared.iter().zip(sources) {
+        let mut units = source::split_modules(text).map_err(|e| with_file(e, s.name))?;
+        if units.is_empty() {
+            units.push(text.clone());
+        }
+        for unit in &units {
+            let (found, unit_warnings) =
+                run_compiler(unit).map_err(|e| schema_error(&e, s.name))?;
+            definitions.extend(found);
+            for warning in unit_warnings {
+                // Unresolved imports are expected here and reported, where
+                // they matter, by `Schema::unusable_types`.
+                let missing_import = matches!(
+                    &warning,
+                    CompilerError::Linker(linker) if linker.kind == LinkerErrorType::MissingDependency
+                );
+                if !missing_import {
+                    warnings.push(warning.to_string());
                 }
             }
-            return Err(schema_error(&e, None));
         }
-    };
+    }
+    let constants = integer_constants(&values);
 
     let mut schema = Schema {
         modules: BTreeMap::new(),
@@ -166,8 +172,11 @@ pub(super) fn load(sources: &[Source<'_>]) -> Result<Schema> {
             });
         let context = Context {
             automatic: header.tagging_environment == TaggingEnvironment::Automatic,
+            explicit_default: header.tagging_environment == TaggingEnvironment::Explicit,
             module: &header.name,
             classes: &classes,
+            constants: &constants,
+            imports: &module.imports,
         };
         let mut ty = if t.parameterization.is_some() {
             Type::new(Kind::Unsupported(format!(
@@ -178,7 +187,7 @@ pub(super) fn load(sources: &[Source<'_>]) -> Result<Schema> {
             context.convert(&t.ty, &t.name)
         };
         if let Some(tag) = &t.tag {
-            ty.tags.insert(0, tag_spec(tag));
+            ty.tags.insert(0, tag_spec(tag, context.explicit_default));
         }
         module.types.insert(t.name.clone(), ty);
     }
@@ -196,6 +205,31 @@ pub(super) fn load(sources: &[Source<'_>]) -> Result<Schema> {
                 name,
                 ..Module::default()
             });
+    }
+
+    // The schema parser keeps one definition per type name; say so rather
+    // than let the others vanish.
+    for (module, name) in &defined {
+        let present = schema
+            .modules
+            .get(module)
+            .is_some_and(|m| m.types.contains_key(name));
+        if !present {
+            let elsewhere: Vec<&str> = defined
+                .iter()
+                .filter(|(m, n)| n == name && m != module)
+                .map(|(m, _)| m.as_str())
+                .collect();
+            schema.warnings.push(if elsewhere.is_empty() {
+                format!("type {module}.{name} was not understood and is ignored")
+            } else {
+                format!(
+                    "type {module}.{name} is ignored: the name is also defined in {} and only one \
+                     definition per name is supported",
+                    elsewhere.join(", ")
+                )
+            });
+        }
     }
 
     // Defaults can only be evaluated once every type is known.
@@ -218,7 +252,7 @@ fn with_file(e: Error, file: Option<&str>) -> Error {
     }
 }
 
-fn tag_spec(tag: &AsnTag) -> TagSpec {
+fn tag_spec(tag: &AsnTag, explicit_default: bool) -> TagSpec {
     TagSpec {
         tag: Tag {
             class: match tag.tag_class {
@@ -229,14 +263,42 @@ fn tag_spec(tag: &AsnTag) -> TagSpec {
             },
             number: u32::try_from(tag.id).unwrap_or(u32::MAX),
         },
-        explicit: tag.environment == TaggingEnvironment::Explicit,
+        // The schema parser applies the module's default only to the
+        // components of top-level types; on tags nested deeper, `Automatic`
+        // means that neither IMPLICIT nor EXPLICIT was written.
+        explicit: match tag.environment {
+            TaggingEnvironment::Explicit => true,
+            TaggingEnvironment::Implicit => false,
+            TaggingEnvironment::Automatic => explicit_default,
+        },
     }
 }
 
 struct Context<'a> {
     automatic: bool,
+    /// Whether a tag without IMPLICIT or EXPLICIT is explicit in this module.
+    explicit_default: bool,
     module: &'a str,
     classes: &'a BTreeMap<String, ObjectClassDefn>,
+    /// INTEGER constants of every module, by `(module, name)`.
+    constants: &'a BTreeMap<(String, String), BigInt>,
+    imports: &'a BTreeMap<String, String>,
+}
+
+/// The INTEGER value assignments written as plain numbers, for resolving
+/// constraint bounds that refer to them.
+fn integer_constants(values: &[ValueAssignment]) -> BTreeMap<(String, String), BigInt> {
+    values
+        .iter()
+        .filter(|v| v.type_text == "INTEGER")
+        .filter_map(|v| {
+            let text: String = v.value_text.split_whitespace().collect();
+            Some((
+                (v.module.clone(), v.name.clone()),
+                text.parse::<BigInt>().ok()?,
+            ))
+        })
+        .collect()
 }
 
 impl Context<'_> {
@@ -306,9 +368,9 @@ impl Context<'_> {
                     .iter()
                     .map(|o| {
                         let mut ty = self.convert(&o.ty, &format!("{what}.{}", o.name));
-                        add_constraints(&mut ty, &o.constraints);
+                        add_constraints(self, &mut ty, &o.constraints);
                         if let Some(tag) = &o.tag {
-                            ty.tags.insert(0, tag_spec(tag));
+                            ty.tags.insert(0, tag_spec(tag, self.explicit_default));
                         }
                         Alternative {
                             name: o.name.clone(),
@@ -345,7 +407,7 @@ impl Context<'_> {
             ASN1Type::SequenceOf(s) | ASN1Type::SetOf(s) => {
                 let mut element = self.convert(&s.element_type, &format!("{what} element"));
                 if let Some(tag) = &s.element_tag {
-                    element.tags.insert(0, tag_spec(tag));
+                    element.tags.insert(0, tag_spec(tag, self.explicit_default));
                 }
                 let kind = if matches!(ty, ASN1Type::SequenceOf(_)) {
                     Kind::SequenceOf(Box::new(element))
@@ -398,7 +460,7 @@ impl Context<'_> {
             ASN1Type::External => return unsupported("EXTERNAL"),
         };
         let mut converted = Type::new(kind);
-        add_constraints(&mut converted, constraints);
+        add_constraints(self, &mut converted, constraints);
         converted
     }
 
@@ -409,9 +471,9 @@ impl Context<'_> {
             .enumerate()
             .map(|(i, m)| {
                 let mut ty = self.convert(&m.ty, &format!("{what}.{}", m.name));
-                add_constraints(&mut ty, &m.constraints);
+                add_constraints(self, &mut ty, &m.constraints);
                 if let Some(tag) = &m.tag {
-                    ty.tags.insert(0, tag_spec(tag));
+                    ty.tags.insert(0, tag_spec(tag, self.explicit_default));
                 }
                 let extension = s.extensible.is_some_and(|first| i >= first);
                 let default = match &m.optionality {
@@ -453,26 +515,47 @@ fn integer_of(value: &ASN1Value) -> Option<BigInt> {
     }
 }
 
+impl Context<'_> {
+    /// An integer bound: a literal, or a reference to an INTEGER constant of
+    /// this module or one it imports from.
+    fn bound(&self, value: &ASN1Value) -> Option<BigInt> {
+        match value {
+            ASN1Value::ElsewhereDeclaredValue { identifier, .. }
+            | ASN1Value::LinkedElsewhereDefinedValue { identifier, .. } => {
+                let module = self
+                    .imports
+                    .get(identifier)
+                    .map_or(self.module, String::as_str);
+                self.constants
+                    .get(&(module.to_string(), identifier.clone()))
+                    .cloned()
+            }
+            ASN1Value::LinkedNestedValue { value, .. } => self.bound(value),
+            other => integer_of(other),
+        }
+    }
+}
+
 /// Ranges of a subtype element, or `None` if it is not a plain value set.
-fn ranges_of(set: &ElementOrSetOperation) -> Option<Vec<Range>> {
+fn ranges_of(ctx: &Context<'_>, set: &ElementOrSetOperation) -> Option<Vec<Range>> {
     match set {
-        ElementOrSetOperation::Element(element) => ranges_of_element(element),
+        ElementOrSetOperation::Element(element) => ranges_of_element(ctx, element),
         ElementOrSetOperation::SetOperation(op) if op.operator == SetOperator::Union => {
-            let mut ranges = ranges_of_element(&op.base)?;
-            ranges.extend(ranges_of(&op.operant)?);
+            let mut ranges = ranges_of_element(ctx, &op.base)?;
+            ranges.extend(ranges_of(ctx, &op.operant)?);
             Some(ranges)
         }
         ElementOrSetOperation::SetOperation(_) => None,
     }
 }
 
-fn ranges_of_element(element: &SubtypeElements) -> Option<Vec<Range>> {
+fn ranges_of_element(ctx: &Context<'_>, element: &SubtypeElements) -> Option<Vec<Range>> {
     match element {
         SubtypeElements::SingleValue {
             value,
             extensible: false,
         } => {
-            let n = integer_of(value)?;
+            let n = ctx.bound(value)?;
             Some(vec![Range {
                 min: Some(n.clone()),
                 max: Some(n),
@@ -485,7 +568,7 @@ fn ranges_of_element(element: &SubtypeElements) -> Option<Vec<Range>> {
         } => {
             let bound = |v: &Option<ASN1Value>| match v {
                 None => Some(None),
-                Some(v) => integer_of(v).map(Some),
+                Some(v) => ctx.bound(v).map(Some),
             };
             Some(vec![Range {
                 min: bound(min)?,
@@ -496,7 +579,7 @@ fn ranges_of_element(element: &SubtypeElements) -> Option<Vec<Range>> {
     }
 }
 
-fn add_constraints(ty: &mut Type, constraints: &[Constraint]) {
+fn add_constraints(ctx: &Context<'_>, ty: &mut Type, constraints: &[Constraint]) {
     for constraint in constraints {
         let Constraint::Subtype(spec) = constraint else {
             continue;
@@ -506,7 +589,7 @@ fn add_constraints(ty: &mut Type, constraints: &[Constraint]) {
         }
         match &spec.set {
             ElementOrSetOperation::Element(SubtypeElements::SizeConstraint(inner)) => {
-                if let Some(ranges) = ranges_of(inner) {
+                if let Some(ranges) = ranges_of(ctx, inner) {
                     ty.constraints.size.push(ranges);
                 }
             }
@@ -514,7 +597,7 @@ fn add_constraints(ty: &mut Type, constraints: &[Constraint]) {
                 // Value ranges only make sense for INTEGER; other types use
                 // the same syntax for things this crate does not check.
                 if matches!(ty.kind, Kind::Integer { .. } | Kind::Ref { .. }) {
-                    if let Some(ranges) = ranges_of(set) {
+                    if let Some(ranges) = ranges_of(ctx, set) {
                         ty.constraints.value.push(ranges);
                     }
                 }
