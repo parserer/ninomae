@@ -1,0 +1,28 @@
+[package]
+name = "ninomae-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ninomae = { path = ".." }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "notation"
+path = "fuzz_targets/notation.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -1,0 +1,1 @@
+tree : { value bits : '1011'B, children { { value r : -1.5e3 }, { value open : '0500'H } } }

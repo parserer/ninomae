@@ -1,24 +1,77 @@
-name: Rust
+name: CI
 
 on:
   push:
-    paths:
-      - src/**
-      - test/**
-      - Cargo.*
   pull_request:
-    branches: [ "master" ]
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
-    - name: Lint
-      run: cargo clippy
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@v4
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        # Includes the README commands (tests/cli.rs) and, since the runner
+        # has openssl and a trust store, the interoperability tests.
+        run: cargo test --all-targets --locked
+      - name: Doc tests
+        run: cargo test --doc --locked
+      - name: Documentation
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: "-Dwarnings"
+
+  msrv:
+    name: Minimum supported Rust (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 check --all-targets --locked
+
+  miri:
+    name: Miri (unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component miri
+      - run: cargo +nightly miri test --lib --locked
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Line coverage of at least 90%
+        run: cargo llvm-cov --all-targets --locked --summary-only --fail-under-lines 90
+
+  fuzz:
+    name: Fuzz (smoke run)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@cargo-fuzz
+      - name: decode
+        run: |
+          mkdir -p fuzz/corpus/decode
+          cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds/decode -- -max_total_time=120 -max_len=2048
+      - name: notation
+        run: |
+          mkdir -p fuzz/corpus/notation
+          cargo +nightly fuzz run notation fuzz/corpus/notation fuzz/seeds/notation -- -max_total_time=60 -max_len=512
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts

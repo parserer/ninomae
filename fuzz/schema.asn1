@@ -1,0 +1,66 @@
+-- Types the fuzz targets decode into: every supported construct, with no
+-- extensible type, so that accepted DER must re-encode to the same octets.
+Fuzz DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+Colour ::= ENUMERATED { red(0), green(1), blue(5), negative(-3) }
+Flags ::= BIT STRING { a(0), b(1), c(9) }
+Small ::= INTEGER (-5..300)
+
+Leaf ::= CHOICE {
+  n NULL,
+  b BOOLEAN,
+  i INTEGER,
+  s Small,
+  e Colour,
+  r REAL,
+  bits BIT STRING,
+  flags Flags,
+  octets OCTET STRING (SIZE (0..5)),
+  oid OBJECT IDENTIFIER,
+  utf8 UTF8String,
+  printable PrintableString (SIZE (1..8)),
+  ia5 IA5String,
+  numeric NumericString,
+  visible VisibleString,
+  bmp BMPString,
+  universal UniversalString,
+  teletex TeletexString,
+  utc UTCTime,
+  gen GeneralizedTime,
+  open ANY
+}
+
+Record ::= SEQUENCE {
+  id INTEGER,
+  flag BOOLEAN DEFAULT FALSE,
+  level Small DEFAULT 7,
+  colour Colour DEFAULT green,
+  note UTF8String OPTIONAL,
+  leaf Leaf
+}
+
+Bag ::= SET {
+  x INTEGER OPTIONAL,
+  y BOOLEAN,
+  z UTF8String DEFAULT "z",
+  inner Record OPTIONAL
+}
+
+Tree ::= SEQUENCE {
+  value Leaf,
+  children SEQUENCE (SIZE (0..3)) OF Tree OPTIONAL
+}
+
+Wrapped ::= [APPLICATION 40] EXPLICIT Leaf
+
+Mixed ::= CHOICE {
+  record Record,
+  bag Bag,
+  tree Tree,
+  list SEQUENCE OF Leaf,
+  set SET OF Small,
+  records SET OF Record,
+  wrapped Wrapped
+}
+
+END

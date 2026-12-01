@@ -1,9 +1,25 @@
 [package]
 name = "ninomae"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+rust-version = "1.88"
+description = "ASN.1 toolkit: schema-driven BER/DER encoding and decoding with a cargo-like CLI"
+license = "MIT"
+repository = "https://github.com/parserer/ninomae"
+readme = "README.md"
+keywords = ["asn1", "der", "ber", "x509", "cli"]
+categories = ["encoding", "command-line-utilities", "parser-implementations"]
+exclude = ["references/", "fuzz/", ".github/"]
 
 [dependencies]
+asn1-rs = "0.7"
+base64 = "0.22"
 clap = { version = "4.4.14", features = ["derive"] }
+num-bigint = "0.4"
+num-traits = "0.2"
+rasn-compiler = "0.16"
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
