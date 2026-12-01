@@ -404,8 +404,10 @@ pub fn decode_string(kind: StringKind, content: &[u8]) -> Result<String> {
                 return Err(bad("has an odd number of octets"));
             }
             let units: Vec<u16> = content
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
                 .collect();
             // BMPString is UCS-2: surrogates are not characters.
             char::decode_utf16(units)
@@ -417,8 +419,10 @@ pub fn decode_string(kind: StringKind, content: &[u8]) -> Result<String> {
                 return Err(bad("length is not a multiple of four octets"));
             }
             content
-                .chunks_exact(4)
-                .map(|c| char::from_u32(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|quad| char::from_u32(u32::from_be_bytes(*quad)))
                 .collect::<Option<String>>()
                 .ok_or_else(|| bad("contains an invalid code point"))?
         }

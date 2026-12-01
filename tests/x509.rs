@@ -299,9 +299,10 @@ fn self_signed_certificate_is_accepted_and_verified_by_openssl() {
         "{}",
         String::from_utf8_lossy(&text.stderr)
     );
-    let text = String::from_utf8(text.stdout).unwrap();
+    // OpenSSL versions differ in whether they put spaces around `=`.
+    let text = String::from_utf8(text.stdout).unwrap().replace(" = ", "=");
     assert!(
-        text.contains("Issuer: C = ID, O = ninomae, CN = ninomae example CA"),
+        text.contains("Issuer: C=ID, O=ninomae, CN=ninomae example CA"),
         "{text}"
     );
     assert!(
